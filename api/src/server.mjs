@@ -170,34 +170,67 @@ app.post("/api/appliances/:id/ask", async (req, res) => {
   }
 });
 
-app.post("/api/appliances/:id/upload-manual", upload.single("file"), async (req, res) => {
-  try {
-    const a = db.prepare("SELECT * FROM appliances WHERE id = ?").get(req.params.id);
-    if (!a) return res.status(404).json({ error: "not_found" });
-    if (!req.file) return res.status(400).json({ error: "file_required" });
+// Indexing runs after the response so large manuals don't hold the request open.
+const uploadJobs = new Map();
 
-    const pages = await extractPages(req.file.path);
+async function indexUploadedManual(appliance, file, job) {
+  try {
+    const pages = await extractPages(file.path, {
+      onProgress: (done, total) => { job.done = done; job.total = total; },
+    });
+    const withText = pages.filter((p) => p.text.trim());
+    const textChars = withText.reduce((n, p) => n + p.text.length, 0);
+    if (textChars < 200) {
+      throw new Error("This PDF has no readable text (it looks like a scanned image). Please upload the text version of the manual.");
+    }
+
+    job.phase = "saving";
     const manualId = uid("man");
     db.prepare(`
       INSERT INTO manuals (id, product_id, doc_type, title, source_url, license_status, page_count, local_path)
       VALUES (?, ?, 'user_upload', ?, NULL, 'user_private', ?, ?)
-    `).run(manualId, a.product_id, req.file.originalname || "Uploaded manual", pages.length, req.file.path);
+    `).run(manualId, appliance.product_id, file.originalname || "Uploaded manual", pages.length, file.path);
 
-    if (a.product_id) {
-      db.prepare("INSERT OR IGNORE INTO manual_products (manual_id, product_id) VALUES (?, ?)").run(manualId, a.product_id);
+    if (appliance.product_id) {
+      db.prepare("INSERT OR IGNORE INTO manual_products (manual_id, product_id) VALUES (?, ?)").run(manualId, appliance.product_id);
     }
 
     const insert = db.prepare("INSERT INTO chunks (manual_id, page, text, embedding) VALUES (?, ?, ?, ?)");
     db.exec("BEGIN");
-    for (const p of pages) insert.run(manualId, p.page, p.text, JSON.stringify(bagEmbedding(p.text)));
-    db.exec("COMMIT");
+    try {
+      for (const p of withText) insert.run(manualId, p.page, p.text, JSON.stringify(bagEmbedding(p.text)));
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
 
-    db.prepare("UPDATE appliances SET manual_id = ? WHERE id = ?").run(manualId, a.id);
-    res.status(201).json({ manualId, pageCount: pages.length });
+    db.prepare("UPDATE appliances SET manual_id = ? WHERE id = ?").run(manualId, appliance.id);
+    Object.assign(job, { status: "ready", phase: "done", manualId, pageCount: pages.length });
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "upload_failed", detail: String(err.message || err) });
+    console.error("[upload]", err);
+    Object.assign(job, { status: "error", error: String(err.message || err) });
   }
+}
+
+app.post("/api/appliances/:id/upload-manual", upload.single("file"), (req, res) => {
+  const a = db.prepare("SELECT * FROM appliances WHERE id = ?").get(req.params.id);
+  if (!a) return res.status(404).json({ error: "not_found" });
+  if (!req.file) return res.status(400).json({ error: "file_required" });
+  if (uploadJobs.get(a.id)?.status === "processing") {
+    return res.status(409).json({ error: "upload_in_progress" });
+  }
+
+  const job = { status: "processing", phase: "reading", done: 0, total: 0, startedAt: Date.now() };
+  uploadJobs.set(a.id, job);
+  indexUploadedManual(a, req.file, job);
+  res.status(202).json({ status: "processing" });
+});
+
+app.get("/api/appliances/:id/upload-status", (req, res) => {
+  const job = uploadJobs.get(req.params.id);
+  if (!job) return res.json({ status: "none" });
+  res.json(job);
 });
 
 app.get("/api/manuals/:id/pages/:page", (req, res) => {

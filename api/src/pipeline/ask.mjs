@@ -8,6 +8,25 @@ export function pagesForManual(db, manualId) {
   return db.prepare("SELECT page, text FROM chunks WHERE manual_id = ? ORDER BY page").all(manualId);
 }
 
+const indexCache = new Map();
+const INDEX_CACHE_MAX = 30;
+
+function manualIndex(db, manualId) {
+  const hit = indexCache.get(manualId);
+  if (hit) return hit;
+  const pages = db.prepare("SELECT page, text, embedding FROM chunks WHERE manual_id = ? ORDER BY page")
+    .all(manualId)
+    .map((r) => {
+      let embedding = null;
+      try { embedding = r.embedding ? JSON.parse(r.embedding) : null; } catch {}
+      return { page: r.page, text: r.text, embedding };
+    });
+  const entry = { pages, index: buildIndex(pages) };
+  indexCache.set(manualId, entry);
+  if (indexCache.size > INDEX_CACHE_MAX) indexCache.delete(indexCache.keys().next().value);
+  return entry;
+}
+
 function tagFromText(text) {
   if (/caution|warning|do not|turn off|unplug|never|not from|manual did not/i.test(text)) return "warning";
   if (/press|select|set|check|clean|turn|use|operate|replace batteries|wait/i.test(text)) return "instruction";
@@ -74,7 +93,7 @@ async function notInManualWithOptionalGemini({ model, question, manualId, reason
 
 export async function askAboutManual(db, { model, question, manualId, useLlm = true }) {
   const gate = proOnlyGate(question);
-  const pages = pagesForManual(db, manualId);
+  const { pages, index } = manualIndex(db, manualId);
   if (!pages.length) {
     return notInManualWithOptionalGemini({
       model,
@@ -95,7 +114,6 @@ export async function askAboutManual(db, { model, question, manualId, useLlm = t
     };
   }
 
-  const index = buildIndex(pages);
   const hits = search(index, question, 8);
   const hitPages = hits
     .map((h) => {

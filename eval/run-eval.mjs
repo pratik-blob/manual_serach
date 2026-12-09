@@ -33,7 +33,11 @@ for (const item of questions) {
     useLlm: false,
   });
   const statusOk = item.expect.includes(res.status);
-  const pageOk = !item.pages || (res.pages || []).some((p) => item.pages.includes(p.page)) || (res.referencePages || []).some((p) => item.pages.includes(p));
+  const citedPages = [
+    ...(res.steps || []).map((s) => s.page),
+    ...(res.referencePages || []),
+  ];
+  const pageOk = !item.pages || citedPages.some((p) => item.pages.includes(p));
   const ok = statusOk && pageOk;
   if (ok) pass++;
   console.log(`${ok ? "PASS" : "FAIL"}  ${res.status.padEnd(16)}  ${item.q}`);

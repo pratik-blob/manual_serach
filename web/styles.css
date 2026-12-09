@@ -315,6 +315,18 @@ button { cursor: pointer; }
   margin: 12px 18px 0; padding: 12px 14px; border-radius: 12px;
   background: var(--warn-soft); border: 1px solid #edd8ad;
 }
+.upload-line.uploading {
+  flex-direction: column; align-items: stretch;
+  background: var(--accent-soft); border-color: #b7d9d2;
+}
+.upload-progress-text strong { color: var(--accent); }
+.progress {
+  height: 6px; border-radius: 99px; background: rgba(13, 88, 82, 0.12); overflow: hidden;
+}
+.progress-bar {
+  height: 100%; border-radius: 99px; background: var(--accent);
+  transition: width .4s ease;
+}
 .list { display: grid; gap: 8px; }
 .item {
   text-align: left; width: 100%; border: 1px solid var(--line); background: var(--surface);

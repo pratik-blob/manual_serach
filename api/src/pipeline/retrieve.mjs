@@ -27,7 +27,12 @@ export function tokenize(text) {
 }
 
 export function buildIndex(pages) {
-  const docs = pages.map((p) => ({ page: p.page, tokens: tokenize(p.text), raw: p.text, embedding: p.embedding || null }));
+  const docs = pages.map((p) => {
+    const tokens = tokenize(p.text);
+    const tf = new Map();
+    for (const t of tokens) tf.set(t, (tf.get(t) ?? 0) + 1);
+    return { page: p.page, tokens, tf, raw: p.text, embedding: p.embedding || bagEmbedding(p.text) };
+  });
   const avgLen = docs.reduce((a, d) => a + d.tokens.length, 0) / Math.max(docs.length, 1);
   const df = new Map();
   for (const d of docs) for (const t of new Set(d.tokens)) df.set(t, (df.get(t) ?? 0) + 1);
@@ -36,8 +41,7 @@ export function buildIndex(pages) {
 
 function bm25Score(index, terms, d) {
   const k1 = 1.5, b = 0.75;
-  const tf = new Map();
-  for (const t of d.tokens) tf.set(t, (tf.get(t) ?? 0) + 1);
+  const tf = d.tf;
   let score = 0, matched = 0;
   for (const t of terms) {
     const f = tf.get(t) ?? 0;

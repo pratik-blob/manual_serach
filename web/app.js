@@ -19,6 +19,7 @@ const state = {
   history: [],
   evidence: null,
   busy: false,
+  upload: null,
   modelMatch: null,
   draft: { name: "", model: "", problem: "", productId: null },
 };
@@ -74,6 +75,7 @@ async function openAppliance(id, chatId = null, autoAsk = true) {
   state.chatId = chatId;
   state.messages = [];
   state.evidence = null;
+  state.upload = null;
   if (chatId) {
     const c = await api("/api/chats/" + chatId);
     state.messages = c.messages.map(normalizeStoredMessage);
@@ -309,6 +311,70 @@ function addView() {
   );
 }
 
+async function uploadManual(a, file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  state.upload = { status: "uploading", done: 0, total: 0, fileName: file.name };
+  render();
+  try {
+    const r = await fetch("/api/appliances/" + a.id + "/upload-manual", { method: "POST", body: fd });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.detail || data.error || "Upload failed");
+
+    while (true) {
+      await sleep(800);
+      if (state.appliance?.id !== a.id) return;
+      const job = await api("/api/appliances/" + a.id + "/upload-status");
+      if (job.status === "error") throw new Error(job.error || "Could not read this manual");
+      state.upload = { ...state.upload, ...job };
+      updateUploadProgress();
+      if (job.status === "ready") break;
+    }
+
+    const fresh = await api("/api/appliances/" + a.id);
+    state.manual = fresh.manual;
+    state.upload = null;
+    render();
+    if (a.problem) await ask(a.problem);
+  } catch (err) {
+    state.upload = null;
+    render();
+    alert(err.message);
+  }
+}
+
+function uploadLabel(u) {
+  if (u.status === "uploading") return "Uploading " + (u.fileName || "manual") + "…";
+  if (u.phase === "saving") return "Saving pages…";
+  if (u.total) return `Reading manual — page ${u.done} of ${u.total}`;
+  return "Reading manual…";
+}
+
+function uploadPercent(u) {
+  if (u.status === "uploading") return 4;
+  if (u.phase === "saving" || u.status === "ready") return 100;
+  return u.total ? Math.max(6, Math.round((u.done / u.total) * 96)) : 6;
+}
+
+function uploadProgressView(u) {
+  return h("div", { class: "upload-line uploading", id: "upload-progress" },
+    h("div", { class: "upload-progress-text" },
+      h("strong", { "data-upload": "label" }, uploadLabel(u)),
+      h("div", { class: "muted" }, "Big manuals can take a minute. You can keep this page open.")
+    ),
+    h("div", { class: "progress" },
+      h("div", { class: "progress-bar", "data-upload": "bar", style: `width:${uploadPercent(u)}%` })
+    )
+  );
+}
+
+function updateUploadProgress() {
+  const root = document.getElementById("upload-progress");
+  if (!root || !state.upload) return render();
+  root.querySelector("[data-upload=label]").textContent = uploadLabel(state.upload);
+  root.querySelector("[data-upload=bar]").style.width = uploadPercent(state.upload) + "%";
+}
+
 function field(label, input) {
   return h("label", { class: "field" }, h("span", {}, label), input);
 }
@@ -326,7 +392,9 @@ function chatView() {
         ),
         hasManual ? h("span", { class: "badge ok" }, "Manual linked") : h("span", { class: "badge warn" }, "Manual needed")
       ),
-      !hasManual
+      !hasManual && state.upload
+        ? uploadProgressView(state.upload)
+        : !hasManual
         ? h("div", { class: "upload-line" },
             h("div", {},
               h("strong", {}, "Upload a manual to continue"),
@@ -336,23 +404,9 @@ function chatView() {
               "Upload PDF",
               h("input", {
                 type: "file", accept: "application/pdf", style: "display:none",
-                onchange: async (e) => {
+                onchange: (e) => {
                   const file = e.target.files?.[0];
-                  if (!file) return;
-                  const fd = new FormData();
-                  fd.append("file", file);
-                  state.busy = true; render();
-                  try {
-                    const r = await fetch("/api/appliances/" + a.id + "/upload-manual", { method: "POST", body: fd });
-                    const data = await r.json();
-                    if (!r.ok) throw new Error(data.detail || data.error);
-                    const fresh = await api("/api/appliances/" + a.id);
-                    state.manual = fresh.manual;
-                    if (a.problem) await ask(a.problem);
-                  } catch (err) {
-                    alert(err.message);
-                  }
-                  state.busy = false; render();
+                  if (file) uploadManual(a, file);
                 },
               })
             )
