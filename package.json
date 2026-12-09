@@ -1,0 +1,17 @@
+{
+  "name": "fixmanual",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "install:api": "npm install --prefix api",
+    "db:init": "npm run db:init --prefix api",
+    "seed": "npm run seed --prefix api",
+    "seed:1000": "npm run seed:1000 --prefix api",
+    "start": "npm start --prefix api",
+    "eval": "npm run eval --prefix api",
+    "desktop": "npm start --prefix desktop"
+  }
+}

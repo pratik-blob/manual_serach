@@ -1,0 +1,13 @@
+node_modules/
+desktop/node_modules/
+api/node_modules/
+data/uploads/
+data/*.sqlite
+data/*.sqlite-*
+.env
+api/.env
+.DS_Store
+*.log
+.vercel
+.idea/
+.vscode/

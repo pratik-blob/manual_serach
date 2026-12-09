@@ -1,0 +1,20 @@
+{
+  "name": "fixmanual-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node --watch src/server.mjs",
+    "db:init": "node src/db-init.mjs",
+    "seed": "node ../ingest/seed.mjs",
+    "seed:1000": "node ../ingest/seed-1000.mjs",
+    "eval": "node ../eval/run-eval.mjs"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "multer": "^1.4.5-lts.1",
+    "pdfjs-dist": "^4.10.38"
+  }
+}
