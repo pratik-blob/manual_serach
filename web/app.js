@@ -311,25 +311,103 @@ function addView() {
   );
 }
 
-async function uploadManual(a, file) {
+let pdfjsPromise = null;
+function loadPdfjs() {
+  pdfjsPromise ||= import("/vendor/pdfjs/pdf.min.mjs").then((lib) => {
+    lib.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.mjs";
+    return lib;
+  });
+  return pdfjsPromise;
+}
+
+// Same line-grouping as the server's extract.mjs so retrieval behaves identically.
+function textFromContent(content) {
+  const lines = new Map();
+  for (const item of content.items) {
+    if (!item.str?.trim()) continue;
+    const y = Math.round(item.transform[5]);
+    lines.set(y, (lines.get(y) || "") + (lines.get(y) ? " " : "") + item.str);
+  }
+  return [...lines.entries()]
+    .sort((x, y) => y[0] - x[0])
+    .map(([, t]) => t.trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+async function extractPdfInBrowser(file, onProgress) {
+  const lib = await loadPdfjs();
+  const doc = await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()), disableFontFace: true, isEvalSupported: false }).promise;
+  const pages = [];
+  try {
+    onProgress(0, doc.numPages);
+    for (let i = 1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      pages.push({ page: i, text: textFromContent(await page.getTextContent()) });
+      page.cleanup();
+      onProgress(i, doc.numPages);
+    }
+  } finally {
+    await doc.destroy();
+  }
+  return pages;
+}
+
+async function uploadTextInBrowser(a, file) {
+  let pages;
+  try {
+    state.upload = { ...state.upload, status: "processing", phase: "reading" };
+    pages = await extractPdfInBrowser(file, (done, total) => {
+      state.upload = { ...state.upload, done, total };
+      updateUploadProgress();
+    });
+  } catch (err) {
+    console.warn("Browser PDF read failed, using server upload:", err);
+    return false;
+  }
+  state.upload = { ...state.upload, phase: "saving" };
+  updateUploadProgress();
+  const r = await fetch("/api/appliances/" + a.id + "/upload-manual-text", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title: file.name, pages }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (r.status === 422) throw new Error(data.detail);
+  if (!r.ok) {
+    console.warn("Text upload failed, using server upload:", data);
+    return false;
+  }
+  return true;
+}
+
+async function uploadFileToServer(a, file) {
   const fd = new FormData();
   fd.append("file", file);
   state.upload = { status: "uploading", done: 0, total: 0, fileName: file.name };
+  updateUploadProgress();
+  const r = await fetch("/api/appliances/" + a.id + "/upload-manual", { method: "POST", body: fd });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || data.error || "Upload failed");
+
+  while (true) {
+    await sleep(800);
+    if (state.appliance?.id !== a.id) return;
+    const job = await api("/api/appliances/" + a.id + "/upload-status");
+    if (job.status === "error") throw new Error(job.error || "Could not read this manual");
+    state.upload = { ...state.upload, ...job };
+    updateUploadProgress();
+    if (job.status === "ready") break;
+  }
+}
+
+async function uploadManual(a, file) {
+  state.upload = { status: "processing", phase: "reading", done: 0, total: 0, fileName: file.name };
   render();
   try {
-    const r = await fetch("/api/appliances/" + a.id + "/upload-manual", { method: "POST", body: fd });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.detail || data.error || "Upload failed");
-
-    while (true) {
-      await sleep(800);
-      if (state.appliance?.id !== a.id) return;
-      const job = await api("/api/appliances/" + a.id + "/upload-status");
-      if (job.status === "error") throw new Error(job.error || "Could not read this manual");
-      state.upload = { ...state.upload, ...job };
-      updateUploadProgress();
-      if (job.status === "ready") break;
-    }
+    const sentText = await uploadTextInBrowser(a, file);
+    if (!sentText) await uploadFileToServer(a, file);
+    if (state.appliance?.id !== a.id) return;
 
     const fresh = await api("/api/appliances/" + a.id);
     state.manual = fresh.manual;

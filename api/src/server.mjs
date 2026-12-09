@@ -24,7 +24,8 @@ if (!existsSync(uploadDir)) mkdirSync(uploadDir, { recursive: true });
 const upload = multer({ dest: uploadDir, limits: { fileSize: 40 * 1024 * 1024 } });
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: "2mb" }));
+const defaultJson = express.json({ limit: "2mb" });
+app.use((req, res, next) => (req.path.endsWith("/upload-manual-text") ? next() : defaultJson(req, res, next)));
 
 app.get("/api/health", (_req, res) => {
   const products = db.prepare("SELECT count(*) AS n FROM products").get().n;
@@ -170,7 +171,58 @@ app.post("/api/appliances/:id/ask", async (req, res) => {
   }
 });
 
-// Indexing runs after the response so large manuals don't hold the request open.
+const SCANNED_PDF_MESSAGE =
+  "This PDF has no readable text (it looks like a scanned image). Please upload the text version of the manual.";
+
+function saveManualPages(appliance, { title, pages, localPath = null }) {
+  const withText = pages.filter((p) => p.text.trim());
+  const textChars = withText.reduce((n, p) => n + p.text.length, 0);
+  if (textChars < 200) throw new Error(SCANNED_PDF_MESSAGE);
+
+  const manualId = uid("man");
+  db.prepare(`
+    INSERT INTO manuals (id, product_id, doc_type, title, source_url, license_status, page_count, local_path)
+    VALUES (?, ?, 'user_upload', ?, NULL, 'user_private', ?, ?)
+  `).run(manualId, appliance.product_id, title || "Uploaded manual", pages.length, localPath);
+
+  if (appliance.product_id) {
+    db.prepare("INSERT OR IGNORE INTO manual_products (manual_id, product_id) VALUES (?, ?)").run(manualId, appliance.product_id);
+  }
+
+  const insert = db.prepare("INSERT INTO chunks (manual_id, page, text, embedding) VALUES (?, ?, ?, ?)");
+  db.exec("BEGIN");
+  try {
+    for (const p of withText) insert.run(manualId, p.page, p.text, JSON.stringify(bagEmbedding(p.text)));
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+
+  db.prepare("UPDATE appliances SET manual_id = ? WHERE id = ?").run(manualId, appliance.id);
+  return { manualId, pageCount: pages.length };
+}
+
+// Preferred path: the browser extracts text, so only a few hundred KB cross the network.
+app.post("/api/appliances/:id/upload-manual-text", express.json({ limit: "30mb" }), (req, res) => {
+  const a = db.prepare("SELECT * FROM appliances WHERE id = ?").get(req.params.id);
+  if (!a) return res.status(404).json({ error: "not_found" });
+  const pages = Array.isArray(req.body?.pages)
+    ? req.body.pages
+        .filter((p) => Number.isInteger(p?.page) && typeof p?.text === "string")
+        .map((p) => ({ page: p.page, text: p.text }))
+    : [];
+  if (!pages.length) return res.status(400).json({ error: "pages_required" });
+  try {
+    res.status(201).json(saveManualPages(a, { title: String(req.body.title || "").slice(0, 200), pages }));
+  } catch (err) {
+    const scanned = err.message === SCANNED_PDF_MESSAGE;
+    if (!scanned) console.error("[upload-text]", err);
+    res.status(scanned ? 422 : 500).json({ error: "upload_failed", detail: String(err.message || err) });
+  }
+});
+
+// Fallback path: server-side extraction runs after the response so large PDFs don't hold the request open.
 const uploadJobs = new Map();
 
 async function indexUploadedManual(appliance, file, job) {
@@ -178,37 +230,11 @@ async function indexUploadedManual(appliance, file, job) {
     const pages = await extractPages(file.path, {
       onProgress: (done, total) => { job.done = done; job.total = total; },
     });
-    const withText = pages.filter((p) => p.text.trim());
-    const textChars = withText.reduce((n, p) => n + p.text.length, 0);
-    if (textChars < 200) {
-      throw new Error("This PDF has no readable text (it looks like a scanned image). Please upload the text version of the manual.");
-    }
-
     job.phase = "saving";
-    const manualId = uid("man");
-    db.prepare(`
-      INSERT INTO manuals (id, product_id, doc_type, title, source_url, license_status, page_count, local_path)
-      VALUES (?, ?, 'user_upload', ?, NULL, 'user_private', ?, ?)
-    `).run(manualId, appliance.product_id, file.originalname || "Uploaded manual", pages.length, file.path);
-
-    if (appliance.product_id) {
-      db.prepare("INSERT OR IGNORE INTO manual_products (manual_id, product_id) VALUES (?, ?)").run(manualId, appliance.product_id);
-    }
-
-    const insert = db.prepare("INSERT INTO chunks (manual_id, page, text, embedding) VALUES (?, ?, ?, ?)");
-    db.exec("BEGIN");
-    try {
-      for (const p of withText) insert.run(manualId, p.page, p.text, JSON.stringify(bagEmbedding(p.text)));
-      db.exec("COMMIT");
-    } catch (err) {
-      db.exec("ROLLBACK");
-      throw err;
-    }
-
-    db.prepare("UPDATE appliances SET manual_id = ? WHERE id = ?").run(manualId, appliance.id);
-    Object.assign(job, { status: "ready", phase: "done", manualId, pageCount: pages.length });
+    const saved = saveManualPages(appliance, { title: file.originalname, pages, localPath: file.path });
+    Object.assign(job, { status: "ready", phase: "done", ...saved });
   } catch (err) {
-    console.error("[upload]", err);
+    if (err.message !== SCANNED_PDF_MESSAGE) console.error("[upload]", err);
     Object.assign(job, { status: "error", error: String(err.message || err) });
   }
 }
@@ -239,6 +265,9 @@ app.get("/api/manuals/:id/pages/:page", (req, res) => {
   if (!row) return res.status(404).json({ error: "not_found" });
   res.json(row);
 });
+
+const pdfjsBuildDir = path.resolve(here, "../node_modules/pdfjs-dist/build");
+app.use("/vendor/pdfjs", express.static(pdfjsBuildDir, { maxAge: "7d", immutable: true }));
 
 if (existsSync(webDir)) {
   app.use(express.static(webDir));
